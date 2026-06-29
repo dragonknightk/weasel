@@ -153,11 +153,16 @@ VOID CALLBACK UIImpl::OnTimer(_In_ HWND hwnd,
 }
 
 bool UI::Create(HWND parent) {
+  constexpr DWORD kStyle = WS_POPUP;
+  constexpr DWORD kExStyle =
+      WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
   if (pimpl_) {
-    pimpl_->panel.Create(
-        parent, 0, 0, WS_POPUP,
-        WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-        0U, 0);
+    if (pimpl_->panel.IsWindow()) {
+      ::SetWindowLongPtrW(pimpl_->panel.m_hWnd, GWLP_HWNDPARENT,
+                          reinterpret_cast<LONG_PTR>(parent));
+      return true;
+    }
+    pimpl_->panel.Create(parent, 0, 0, kStyle, kExStyle, 0U, 0);
     return true;
   }
 
@@ -165,10 +170,7 @@ bool UI::Create(HWND parent) {
   if (!pimpl_)
     return false;
 
-  pimpl_->panel.Create(
-      parent, 0, 0, WS_POPUP,
-      WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-      0U, 0);
+  pimpl_->panel.Create(parent, 0, 0, kStyle, kExStyle, 0U, 0);
   return true;
 }
 
@@ -202,7 +204,11 @@ void UI::Destroy(bool full) {
   if (pimpl_) {
     // destroy panel
     if (pimpl_->panel.IsWindow()) {
-      pimpl_->panel.DestroyWindow();
+      if (full) {
+        pimpl_->panel.DestroyWindow();
+      } else {
+        pimpl_->Hide();
+      }
     }
     if (full) {
       delete pimpl_;

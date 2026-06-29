@@ -1120,9 +1120,16 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
 // 由于某些软件并不依赖 WM_PAINT 消息来重绘，在消息循环中直接忽略掉了 WM_PAINT
 // 消息， 导致 DoPaint() 永远不会被调用，这里手动调用 DoPaint() 强制重绘
 void WeaselPanel::RedrawWindow() {
-  HDC hdc = GetDC();
-  DoPaint(hdc);
-  ReleaseDC(hdc);
+  if (!IsWindow()) {
+    return;
+  }
+  if (m_asyncPaintPending) {
+    return;
+  }
+  m_asyncPaintPending = true;
+  if (!PostMessage(WM_WEASEL_ASYNC_PAINT, 0, 0)) {
+    m_asyncPaintPending = false;
+  }
 }
 
 void WeaselPanel::_LayerUpdate(const CRect& rc, CDCHandle dc) {
@@ -1153,11 +1160,30 @@ LRESULT WeaselPanel::OnDestroy(UINT uMsg,
                                WPARAM wParam,
                                LPARAM lParam,
                                BOOL& bHandled) {
+  m_asyncPaintPending = false;
   m_hoverIndex = -1;
   m_lastMousePos = {-1, -1};
   m_sticky = false;
   delete m_layout;
   m_layout = NULL;
+  return 0;
+}
+
+LRESULT WeaselPanel::OnAsyncPaint(UINT uMsg,
+                                  WPARAM wParam,
+                                  LPARAM lParam,
+                                  BOOL& bHandled) {
+  m_asyncPaintPending = false;
+  if (!IsWindow()) {
+    bHandled = true;
+    return 0;
+  }
+  HDC hdc = GetDC();
+  if (hdc) {
+    DoPaint(hdc);
+    ReleaseDC(hdc);
+  }
+  bHandled = true;
   return 0;
 }
 
