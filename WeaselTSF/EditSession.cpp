@@ -2,8 +2,10 @@
 #include "WeaselTSF.h"
 #include "CandidateList.h"
 #include "ResponseParser.h"
+#include <WeaselProbe.h>
 
 STDAPI WeaselTSF::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe("tsf.do_edit_session");
   // get commit string from server
   std::wstring commit;
   weasel::Config config;
@@ -11,12 +13,18 @@ STDAPI WeaselTSF::DoEditSession(TfEditCookie ec) {
   weasel::ResponseParser parser(&commit, context.get(), &_status, &config,
                                 &_cand->style());
 
-  bool ok = m_client.GetResponseData(std::ref(parser));
+  bool ok = false;
+  {
+    weasel_probe::Scope response_probe("tsf.get_response_data");
+    ok = m_client.GetResponseData(std::ref(parser));
+    response_probe.Add(weasel_probe::Format(",\"ok\":%d", ok));
+  }
 
   _UpdateLanguageBar(_status);
 
   if (ok) {
     if (!commit.empty()) {
+      probe.Add(weasel_probe::Format(",\"commit_len\":%zu", commit.length()));
       // For auto-selecting, commit and preedit can both exist.
       // Commit and close the original composition first.
       if (!_IsComposing()) {
@@ -43,5 +51,9 @@ STDAPI WeaselTSF::DoEditSession(TfEditCookie ec) {
 
   _UpdateUI(*context, _status);
 
+  probe.Add(weasel_probe::Format(
+      ",\"ok\":%d,\"composing\":%d,\"candidate_count\":%zu,\"preedit_len\":%zu",
+      ok, _status.composing, context->cinfo.candies.size(),
+      context->preedit.str.size()));
   return TRUE;
 }

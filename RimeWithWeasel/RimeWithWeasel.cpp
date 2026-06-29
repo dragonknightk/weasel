@@ -3,6 +3,7 @@
 #include <RimeWithWeasel.h>
 #include <StringAlgorithm.hpp>
 #include <WeaselConstants.h>
+#include <WeaselProbe.h>
 #include <WeaselUtility.h>
 
 #include <filesystem>
@@ -264,13 +265,30 @@ void RimeWithWeaselHandler::UpdateColorTheme(BOOL darkMode) {
 BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
                                             WeaselSessionId ipc_id,
                                             EatLine eat) {
+  weasel_probe::Scope probe(
+      "rime_with_weasel.process_key_event",
+      weasel_probe::Format(
+          ",\"keycode\":%lu,\"mask\":%lu,\"ipc_id\":%lu", keyEvent.keycode,
+          keyEvent.mask, ipc_id));
   DLOG(INFO) << "Process key event: keycode = " << keyEvent.keycode
              << ", mask = " << keyEvent.mask << ", ipc_id = " << ipc_id;
-  if (m_disabled)
+  if (m_disabled) {
+    probe.Add(",\"early\":\"disabled\"");
     return FALSE;
+  }
   RimeSessionId session_id = to_session_id(ipc_id);
-  Bool handled = rime_api->process_key(session_id, keyEvent.keycode,
-                                       expand_ibus_modifier(keyEvent.mask));
+  Bool handled = false;
+  {
+    weasel_probe::Scope rime_probe(
+        "rime.process_key",
+        weasel_probe::Format(",\"session_id\":%lu,\"keycode\":%lu,"
+                             "\"expanded_mask\":%d",
+                             session_id, keyEvent.keycode,
+                             expand_ibus_modifier(keyEvent.mask)));
+    handled = rime_api->process_key(session_id, keyEvent.keycode,
+                                    expand_ibus_modifier(keyEvent.mask));
+    rime_probe.Add(weasel_probe::Format(",\"handled\":%d", handled));
+  }
   // vim_mode when keydown only
   if (!handled && !(keyEvent.mask & ibus::Modifier::RELEASE_MASK)) {
     bool isVimBackInCommandMode =
@@ -285,9 +303,20 @@ BOOL RimeWithWeaselHandler::ProcessKeyEvent(KeyEvent keyEvent,
       rime_api->set_option(session_id, "ascii_mode", True);
     }
   }
-  _Respond(ipc_id, eat);
-  _UpdateUI(ipc_id);
+  {
+    weasel_probe::Scope respond_probe(
+        "rime_with_weasel.respond",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+    _Respond(ipc_id, eat);
+  }
+  {
+    weasel_probe::Scope update_probe(
+        "rime_with_weasel.update_ui_after_key",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+    _UpdateUI(ipc_id);
+  }
   m_active_session = ipc_id;
+  probe.Add(weasel_probe::Format(",\"handled\":%d", handled));
   return (BOOL)handled;
 }
 
@@ -361,14 +390,27 @@ void RimeWithWeaselHandler::FocusOut(DWORD param, WeaselSessionId ipc_id) {
 
 void RimeWithWeaselHandler::UpdateInputPosition(RECT const& rc,
                                                 WeaselSessionId ipc_id) {
+  weasel_probe::Scope probe(
+      "rime_with_weasel.update_input_position",
+      weasel_probe::Format(
+          ",\"ipc_id\":%lu,\"left\":%ld,\"top\":%ld,\"right\":%ld,"
+          "\"bottom\":%ld,\"active_session\":%lu",
+          ipc_id, rc.left, rc.top, rc.right, rc.bottom, m_active_session));
   DLOG(INFO) << "Update input position: (" << rc.left << ", " << rc.top
              << "), ipc_id = " << ipc_id
              << ", m_active_session = " << m_active_session;
-  if (m_ui)
+  if (m_ui) {
+    weasel_probe::Scope ui_probe(
+        "rime_with_weasel.ui_update_input_position",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
     m_ui->UpdateInputPosition(rc);
+  }
   if (m_disabled)
     return;
   if (m_active_session != ipc_id) {
+    weasel_probe::Scope update_probe(
+        "rime_with_weasel.update_ui_after_position",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
     _UpdateUI(ipc_id);
     m_active_session = ipc_id;
   }
@@ -516,9 +558,14 @@ bool RimeWithWeaselHandler::_IsDeployerRunning() {
 }
 
 void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
+  weasel_probe::Scope probe(
+      "rime_with_weasel.update_ui",
+      weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
   // if m_ui nullptr, _UpdateUI meaningless
-  if (!m_ui)
+  if (!m_ui) {
+    probe.Add(",\"early\":\"null_ui\"");
     return;
+  }
 
   Status& weasel_status = m_ui->status();
   Context weasel_context;
@@ -528,7 +575,12 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   if (ipc_id == 0)
     weasel_status.disabled = m_disabled;
 
-  _GetStatus(weasel_status, ipc_id, weasel_context);
+  {
+    weasel_probe::Scope status_probe(
+        "rime_with_weasel.get_status",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+    _GetStatus(weasel_status, ipc_id, weasel_context);
+  }
 
   SessionStatus& session_status = get_session_status(ipc_id);
   if (rime_api->get_option(session_id, "inline_preedit"))
@@ -536,12 +588,40 @@ void RimeWithWeaselHandler::_UpdateUI(WeaselSessionId ipc_id) {
   else
     session_status.style.client_caps &= ~INLINE_PREEDIT_CAPABLE;
 
-  if (!_ShowMessage(weasel_context, weasel_status)) {
-    m_ui->Hide();
-    m_ui->Update(weasel_context, weasel_status);
+  bool shown_message = false;
+  {
+    weasel_probe::Scope show_message_probe(
+        "rime_with_weasel.show_message",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+    shown_message = _ShowMessage(weasel_context, weasel_status);
+    show_message_probe.Add(weasel_probe::Format(",\"shown\":%d", shown_message));
+  }
+  if (!shown_message) {
+    {
+      weasel_probe::Scope hide_probe(
+          "rime_with_weasel.ui_hide",
+          weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+      m_ui->Hide();
+    }
+    {
+      weasel_probe::Scope ui_update_probe(
+          "rime_with_weasel.ui_update",
+          weasel_probe::Format(
+              ",\"ipc_id\":%lu,\"composing\":%d,\"candidate_count\":%zu,"
+              "\"preedit_len\":%zu,\"aux_len\":%zu",
+              ipc_id, weasel_status.composing,
+              weasel_context.cinfo.candies.size(),
+              weasel_context.preedit.str.size(), weasel_context.aux.str.size()));
+      m_ui->Update(weasel_context, weasel_status);
+    }
   }
 
-  _RefreshTrayIcon(session_id, _UpdateUICallback);
+  {
+    weasel_probe::Scope tray_probe(
+        "rime_with_weasel.refresh_tray_icon",
+        weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
+    _RefreshTrayIcon(session_id, _UpdateUICallback);
+  }
 
   {
     std::lock_guard<std::mutex> lock(m_notifier_mutex);
@@ -736,6 +816,9 @@ inline std::string _GetLabelText(const std::vector<Text>& labels,
 }
 
 bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
+  weasel_probe::Scope probe(
+      "rime_with_weasel.respond_inner",
+      weasel_probe::Format(",\"ipc_id\":%lu", ipc_id));
   std::wstring body;
   body.reserve(4096);
   std::vector<const char*> actions;
@@ -931,6 +1014,9 @@ bool RimeWithWeaselHandler::_Respond(WeaselSessionId ipc_id, EatLine eat) {
   if (!eat(body))
     return false;
 
+  probe.Add(weasel_probe::Format(",\"actions\":%zu,\"header_len\":%zu,"
+                                 "\"body_len\":%zu",
+                                 actions.size(), header.size(), body.size()));
   return true;
 }
 

@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 #include "WeaselClientImpl.h"
 #include <StringAlgorithm.hpp>
+#include <WeaselProbe.h>
 
 using namespace weasel;
 
@@ -56,11 +57,16 @@ void ClientImpl::ShutdownServer() {
 }
 
 bool ClientImpl::ProcessKeyEvent(KeyEvent const& keyEvent) {
+  weasel_probe::Scope probe(
+      "ipc.client.process_key_event",
+      weasel_probe::Format(",\"keycode\":%lu,\"mask\":%lu,\"session_id\":%lu",
+                           keyEvent.keycode, keyEvent.mask, session_id));
   if (!_Active())
     return false;
 
   LRESULT ret =
       _SendMessage(WEASEL_IPC_PROCESS_KEY_EVENT, keyEvent, session_id);
+  probe.Add(weasel_probe::Format(",\"result\":%lld", ret));
   return ret != 0;
 }
 
@@ -104,6 +110,12 @@ bool ClientImpl::ChangePage(bool backward) {
 }
 
 void ClientImpl::UpdateInputPosition(RECT const& rc) {
+  weasel_probe::Scope probe(
+      "ipc.client.update_input_position",
+      weasel_probe::Format(
+          ",\"session_id\":%lu,\"left\":%ld,\"top\":%ld,\"right\":%ld,"
+          "\"bottom\":%ld",
+          session_id, rc.left, rc.top, rc.right, rc.bottom));
   if (!_Active())
     return;
   /*
@@ -126,15 +138,28 @@ void ClientImpl::UpdateInputPosition(RECT const& rc) {
   int height = max(0, min(127, (rc.bottom - rc.top) >> hi_res));
   DWORD compressed_rect = ((hi_res & 0x01) << 31) | ((height & 0x7f) << 24) |
                           ((top & 0xfff) << 12) | (left & 0xfff);
+  probe.Add(weasel_probe::Format(",\"compressed_rect\":%lu,\"hi_res\":%d",
+                                  compressed_rect, hi_res));
+  if (has_last_input_position &&
+      last_input_position_session == session_id &&
+      last_input_position_rect == compressed_rect) {
+    probe.Add(",\"skipped_duplicate\":1");
+    return;
+  }
+  has_last_input_position = true;
+  last_input_position_session = session_id;
+  last_input_position_rect = compressed_rect;
   _SendMessage(WEASEL_IPC_UPDATE_INPUT_POS, compressed_rect, session_id);
 }
 
 void ClientImpl::FocusIn() {
+  has_last_input_position = false;
   DWORD client_caps = 0; /* TODO */
   _SendMessage(WEASEL_IPC_FOCUS_IN, client_caps, session_id);
 }
 
 void ClientImpl::FocusOut() {
+  has_last_input_position = false;
   _SendMessage(WEASEL_IPC_FOCUS_OUT, 0, session_id);
 }
 
@@ -149,21 +174,25 @@ void ClientImpl::StartSession() {
   _WriteClientInfo();
   UINT ret = _SendMessage(WEASEL_IPC_START_SESSION, 0, 0);
   session_id = ret;
+  has_last_input_position = false;
 }
 
 void ClientImpl::EndSession() {
   _SendMessage(WEASEL_IPC_END_SESSION, 0, session_id);
   session_id = 0;
+  has_last_input_position = false;
 }
 
 void ClientImpl::StartMaintenance() {
   _SendMessage(WEASEL_IPC_START_MAINTENANCE, 0, 0);
   session_id = 0;
+  has_last_input_position = false;
 }
 
 void ClientImpl::EndMaintenance() {
   _SendMessage(WEASEL_IPC_END_MAINTENANCE, 0, 0);
   session_id = 0;
+  has_last_input_position = false;
 }
 
 bool ClientImpl::Echo() {
@@ -193,10 +222,17 @@ bool ClientImpl::_WriteClientInfo() {
 LRESULT ClientImpl::_SendMessage(WEASEL_IPC_COMMAND Msg,
                                  DWORD wParam,
                                  DWORD lParam) {
+  weasel_probe::Scope probe(
+      "ipc.client.send_message",
+      weasel_probe::Format(",\"msg\":%d,\"wparam\":%lu,\"lparam\":%lu", Msg,
+                           wParam, lParam));
   try {
     PipeMessage req{Msg, wParam, lParam};
-    return channel.Transact(req);
+    LRESULT ret = channel.Transact(req);
+    probe.Add(weasel_probe::Format(",\"result\":%lld", ret));
+    return ret;
   } catch (DWORD /* ex */) {
+    probe.Add(",\"exception\":\"DWORD\"");
     return 0;
   }
 }

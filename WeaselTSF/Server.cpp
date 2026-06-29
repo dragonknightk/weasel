@@ -3,6 +3,7 @@
 #include "Globals.h"
 #include "Register.h"
 #include "WeaselTSF.h"
+#include <WeaselProbe.h>
 #include <VersionHelpers.hpp>
 
 void DllAddRef() {
@@ -50,6 +51,7 @@ STDAPI_(ULONG) CClassFactory::Release() {
 STDAPI CClassFactory::CreateInstance(IUnknown* pUnkOuter,
                                      REFIID riid,
                                      void** ppvObject) {
+  weasel_probe::Scope probe("tsf.class_factory.create_instance");
   WeaselTSF* pCase;
   HRESULT hr;
   if (ppvObject == NULL)
@@ -60,6 +62,8 @@ STDAPI CClassFactory::CreateInstance(IUnknown* pUnkOuter,
   if ((pCase = new WeaselTSF()) == NULL)
     return E_OUTOFMEMORY;
   hr = pCase->QueryInterface(riid, ppvObject);
+  probe.Add(weasel_probe::Format(",\"hr\":%ld,\"created\":%d", hr,
+                                 *ppvObject != NULL));
   pCase->Release();  // caller still holds ref if hr == S_OK
   return hr;
 }
@@ -79,6 +83,7 @@ static void BuildGlobalObjects() {
 }
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppvObject) {
+  weasel_probe::Scope probe("tsf.dll_get_class_object");
   if (g_classFactory == NULL) {
     EnterCriticalSection(&g_cs);
     if (g_classFactory == NULL)
@@ -88,9 +93,12 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppvObject) {
   if (IsEqualIID(riid, IID_IClassFactory) || IsEqualIID(riid, IID_IUnknown)) {
     *ppvObject = g_classFactory;
     DllAddRef();
+    probe.Add(weasel_probe::Format(",\"hr\":%ld,\"ok\":1", NOERROR));
     return NOERROR;
   }
   *ppvObject = NULL;
+  probe.Add(weasel_probe::Format(",\"hr\":%ld,\"ok\":0",
+                                 CLASS_E_CLASSNOTAVAILABLE));
   return CLASS_E_CLASSNOTAVAILABLE;
 }
 

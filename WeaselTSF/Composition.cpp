@@ -3,6 +3,7 @@
 #include "EditSession.h"
 #include "ResponseParser.h"
 #include "CandidateList.h"
+#include <WeaselProbe.h>
 
 /* Start Composition */
 class CStartCompositionEditSession : public CEditSession {
@@ -25,6 +26,7 @@ class CStartCompositionEditSession : public CEditSession {
 };
 
 STDAPI CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe("tsf.edit_session.start_composition");
   HRESULT hr = E_FAIL;
   com_ptr<ITfInsertAtSelection> pInsertAtSelection;
   com_ptr<ITfRange> pRangeComposition;
@@ -72,6 +74,8 @@ STDAPI CStartCompositionEditSession::DoEditSession(TfEditCookie ec) {
 
 void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
                                   BOOL fCUASWorkaroundEnabled) {
+  weasel_probe::Scope probe("tsf.start_composition");
+  _hasLastCompositionPosition = false;
   com_ptr<CStartCompositionEditSession> pStartCompositionEditSession;
   pStartCompositionEditSession.Attach(new CStartCompositionEditSession(
       this, pContext, fCUASWorkaroundEnabled, _cand->style().inline_preedit));
@@ -80,6 +84,7 @@ void WeaselTSF::_StartComposition(com_ptr<ITfContext> pContext,
     HRESULT hr;
     pContext->RequestEditSession(_tfClientId, pStartCompositionEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    probe.Add(weasel_probe::Format(",\"hr\":%ld", hr));
   }
 }
 
@@ -103,6 +108,7 @@ class CEndCompositionEditSession : public CEditSession {
 };
 
 STDAPI CEndCompositionEditSession::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe("tsf.edit_session.end_composition");
   /* Clear the dummy text we set before, if any. */
   if (_pComposition == nullptr)
     return S_OK;
@@ -123,14 +129,19 @@ STDAPI CEndCompositionEditSession::DoEditSession(TfEditCookie ec) {
 }
 
 void WeaselTSF::_EndComposition(com_ptr<ITfContext> pContext, BOOL clear) {
+  weasel_probe::Scope probe(
+      "tsf.end_composition",
+      weasel_probe::Format(",\"clear\":%d", clear));
   CEndCompositionEditSession* pEditSession;
   HRESULT hr;
 
+  _hasLastCompositionPosition = false;
   _cand->EndUI();
   if ((pEditSession = new CEndCompositionEditSession(
            this, pContext, _pComposition, clear)) != NULL) {
     pContext->RequestEditSession(_tfClientId, pEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    probe.Add(weasel_probe::Format(",\"hr\":%ld", hr));
     pEditSession->Release();
   }
 }
@@ -159,11 +170,12 @@ class CGetTextExtentEditSession : public CEditSession {
 };
 
 STDAPI CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe("tsf.edit_session.get_text_extent");
   com_ptr<ITfInsertAtSelection> pInsertAtSelection;
   com_ptr<ITfRange> pRangeComposition;
   ITfRange* pRange;
-  RECT rc;
-  BOOL fClipped;
+  RECT rc = {};
+  BOOL fClipped = FALSE;
   TF_SELECTION selection;
   ULONG nSelection;
 
@@ -182,7 +194,16 @@ STDAPI CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
     pRange = selection.range;
   }
 
-  if ((_pContextView->GetTextExt(ec, pRange, &rc, &fClipped)) == S_OK &&
+  HRESULT get_text_ext_hr;
+  {
+    weasel_probe::Scope text_ext_probe("tsf.get_text_ext");
+    get_text_ext_hr = _pContextView->GetTextExt(ec, pRange, &rc, &fClipped);
+    text_ext_probe.Add(weasel_probe::Format(
+        ",\"hr\":%ld,\"left\":%ld,\"top\":%ld,\"right\":%ld,"
+        "\"bottom\":%ld,\"clipped\":%d",
+        get_text_ext_hr, rc.left, rc.top, rc.right, rc.bottom, fClipped));
+  }
+  if (get_text_ext_hr == S_OK &&
       (rc.left != 0 || rc.top != 0)) {
     // get the foreground window pos and check if rc from GetTextExt is out of
     // window
@@ -208,14 +229,21 @@ STDAPI CGetTextExtentEditSession::DoEditSession(TfEditCookie ec) {
     }
     _pTextService->_SetCompositionPosition(rc);
   }
+  probe.Add(weasel_probe::Format(
+      ",\"hr\":%ld,\"left\":%ld,\"top\":%ld,\"right\":%ld,\"bottom\":%ld",
+      get_text_ext_hr, rc.left, rc.top, rc.right, rc.bottom));
   return S_OK;
 }
 
 /* Composition Window Handling */
 BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
+  weasel_probe::Scope probe("tsf.update_composition_window");
   com_ptr<ITfContextView> pContextView;
-  if (pContext->GetActiveView(&pContextView) != S_OK)
+  HRESULT view_hr = pContext->GetActiveView(&pContextView);
+  if (view_hr != S_OK) {
+    probe.Add(weasel_probe::Format(",\"get_active_view_hr\":%ld", view_hr));
     return FALSE;
+  }
   com_ptr<CGetTextExtentEditSession> pEditSession;
   pEditSession.Attach(
       new CGetTextExtentEditSession(this, pContext, pContextView, _pComposition,
@@ -226,10 +254,17 @@ BOOL WeaselTSF::_UpdateCompositionWindow(com_ptr<ITfContext> pContext) {
   HRESULT hr;
   pContext->RequestEditSession(_tfClientId, pEditSession,
                                TF_ES_ASYNCDONTCARE | TF_ES_READ, &hr);
+  probe.Add(weasel_probe::Format(",\"request_hr\":%ld,\"succeeded\":%d", hr,
+                                 SUCCEEDED(hr)));
   return SUCCEEDED(hr);
 }
 
 void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
+  weasel_probe::Scope probe(
+      "tsf.set_composition_position",
+      weasel_probe::Format(
+          ",\"left\":%ld,\"top\":%ld,\"right\":%ld,\"bottom\":%ld", rc.left,
+          rc.top, rc.right, rc.bottom));
   /* Test if rect is valid.
    * If it is invalid during CUAS test, we need to apply CUAS workaround */
   if (!_fCUASWorkaroundTested) {
@@ -239,11 +274,31 @@ void WeaselTSF::_SetCompositionPosition(const RECT& rc) {
       return;
     }
   }
+  BOOL same_position =
+      _hasLastCompositionPosition &&
+      _lastCompositionPosition.left == rc.left &&
+      _lastCompositionPosition.top == rc.top &&
+      _lastCompositionPosition.right == rc.right &&
+      _lastCompositionPosition.bottom == rc.bottom;
+  probe.Add(weasel_probe::Format(",\"same_as_last\":%d", same_position));
+  if (same_position) {
+    probe.Add(",\"skipped_duplicate\":1");
+    return;
+  }
+  _lastCompositionPosition = rc;
+  _hasLastCompositionPosition = true;
+
   RECT _rc;
   _rc.left = _rc.right = rc.left;
   _rc.top = _rc.bottom = rc.bottom;
-  m_client.UpdateInputPosition(rc);
-  _cand->UpdateInputPosition(rc);
+  {
+    weasel_probe::Scope update_probe("tsf.client_update_input_position");
+    m_client.UpdateInputPosition(rc);
+  }
+  {
+    weasel_probe::Scope cand_probe("tsf.candidate_update_input_position");
+    _cand->UpdateInputPosition(rc);
+  }
 }
 
 /* Inline Preedit */
@@ -266,7 +321,9 @@ class CInlinePreeditEditSession : public CEditSession {
 };
 
 STDAPI CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe("tsf.edit_session.inline_preedit");
   std::wstring preedit = _context->preedit.str;
+  probe.Add(weasel_probe::Format(",\"preedit_len\":%zu", preedit.length()));
 
   com_ptr<ITfRange> pRangeComposition;
   if (_pComposition == nullptr)
@@ -310,6 +367,9 @@ STDAPI CInlinePreeditEditSession::DoEditSession(TfEditCookie ec) {
 BOOL WeaselTSF::_ShowInlinePreedit(
     com_ptr<ITfContext> pContext,
     const std::shared_ptr<weasel::Context> context) {
+  weasel_probe::Scope probe(
+      "tsf.show_inline_preedit",
+      weasel_probe::Format(",\"preedit_len\":%zu", context->preedit.str.size()));
   com_ptr<CInlinePreeditEditSession> pEditSession;
   pEditSession.Attach(
       new CInlinePreeditEditSession(this, pContext, _pComposition, context));
@@ -317,6 +377,7 @@ BOOL WeaselTSF::_ShowInlinePreedit(
     HRESULT hr;
     pContext->RequestEditSession(_tfClientId, pEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    probe.Add(weasel_probe::Format(",\"hr\":%ld", hr));
   }
   return TRUE;
 }
@@ -341,6 +402,9 @@ class CInsertTextEditSession : public CEditSession {
 };
 
 STDMETHODIMP CInsertTextEditSession::DoEditSession(TfEditCookie ec) {
+  weasel_probe::Scope probe(
+      "tsf.edit_session.insert_text",
+      weasel_probe::Format(",\"text_len\":%zu", _text.length()));
   com_ptr<ITfRange> pRange;
   TF_SELECTION tfSelection;
   HRESULT hRet = S_OK;
@@ -368,6 +432,9 @@ STDMETHODIMP CInsertTextEditSession::DoEditSession(TfEditCookie ec) {
 
 BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
                             const std::wstring& text) {
+  weasel_probe::Scope probe(
+      "tsf.insert_text",
+      weasel_probe::Format(",\"text_len\":%zu", text.length()));
   CInsertTextEditSession* pEditSession;
   HRESULT hr;
 
@@ -375,6 +442,7 @@ BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
                                                  text)) != NULL) {
     pContext->RequestEditSession(_tfClientId, pEditSession,
                                  TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
+    probe.Add(weasel_probe::Format(",\"hr\":%ld", hr));
     pEditSession->Release();
   }
 
@@ -382,6 +450,7 @@ BOOL WeaselTSF::_InsertText(com_ptr<ITfContext> pContext,
 }
 
 void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
+  weasel_probe::Scope probe("tsf.update_composition");
   HRESULT hr;
 
   _pEditSessionContext = pContext;
@@ -389,7 +458,13 @@ void WeaselTSF::_UpdateComposition(com_ptr<ITfContext> pContext) {
   _pEditSessionContext->RequestEditSession(
       _tfClientId, this, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE, &hr);
   _async_edit = !!(hr == TF_S_ASYNC);
-  _UpdateCompositionWindow(pContext);
+  probe.Add(weasel_probe::Format(",\"request_hr\":%ld,\"async_edit\":%d", hr,
+                                 _async_edit));
+  if (_async_edit || FAILED(hr)) {
+    _UpdateCompositionWindow(pContext);
+  } else {
+    probe.Add(",\"skipped_window_after_sync\":1");
+  }
 }
 
 /* Composition State */
@@ -404,6 +479,7 @@ STDAPI WeaselTSF::OnCompositionTerminated(TfEditCookie ecWrite,
 }
 
 void WeaselTSF::_AbortComposition(bool clear) {
+  _hasLastCompositionPosition = false;
   m_client.ClearComposition();
   if (_IsComposing()) {
     _EndComposition(_pEditSessionContext, clear);

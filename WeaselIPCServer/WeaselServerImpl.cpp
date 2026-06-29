@@ -3,6 +3,7 @@
 #include <mutex>
 #include <Windows.h>
 #include <resource.h>
+#include <WeaselProbe.h>
 #include <WeaselUtility.h>
 
 namespace weasel {
@@ -172,7 +173,15 @@ int ServerImpl::Run() {
   // auto listener = boost::bind(&PipeServer::Listen, channel.get(), handler);
   //
   auto listener = [this](PipeMessage msg, PipeServer::Respond resp) -> void {
+    long long wait_start_us = weasel_probe::NowUs();
     std::lock_guard guard(g_api_mutex);
+    long long mutex_wait_us = weasel_probe::NowUs() - wait_start_us;
+    weasel_probe::Scope probe(
+        "server.pipe_message.with_mutex",
+        weasel_probe::Format(
+            ",\"msg\":%d,\"wparam\":%lu,\"lparam\":%lu,"
+            "\"mutex_wait_us\":%lld",
+            msg.Msg, msg.wParam, msg.lParam, mutex_wait_us));
     HandlePipeMessage(msg, resp);
   };
   pipeThread = std::make_unique<boost::thread>(
@@ -215,6 +224,12 @@ DWORD ServerImpl::OnEndSession(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnKeyEvent(WEASEL_IPC_COMMAND uMsg,
                              DWORD wParam,
                              DWORD lParam) {
+  KeyEvent key(wParam);
+  weasel_probe::Scope probe(
+      "server.on_key_event",
+      weasel_probe::Format(
+          ",\"msg\":%d,\"keycode\":%lu,\"mask\":%lu,\"ipc_id\":%lu", uMsg,
+          key.keycode, key.mask, lParam));
   if (!m_pRequestHandler /* || !m_pSharedMemory*/)
     return 0;
 
@@ -222,7 +237,9 @@ DWORD ServerImpl::OnKeyEvent(WEASEL_IPC_COMMAND uMsg,
     *channel << msg;
     return true;
   };
-  return m_pRequestHandler->ProcessKeyEvent(KeyEvent(wParam), lParam, eat);
+  DWORD ret = m_pRequestHandler->ProcessKeyEvent(key, lParam, eat);
+  probe.Add(weasel_probe::Format(",\"result\":%lu", ret));
+  return ret;
 }
 
 DWORD ServerImpl::OnShutdownServer(WEASEL_IPC_COMMAND uMsg,
@@ -253,6 +270,11 @@ DWORD ServerImpl::OnFocusOut(WEASEL_IPC_COMMAND uMsg,
 DWORD ServerImpl::OnUpdateInputPosition(WEASEL_IPC_COMMAND uMsg,
                                         DWORD wParam,
                                         DWORD lParam) {
+  weasel_probe::Scope probe(
+      "server.on_update_input_position",
+      weasel_probe::Format(",\"msg\":%d,\"compressed_rect\":%lu,"
+                           "\"ipc_id\":%lu",
+                           uMsg, wParam, lParam));
   if (!m_pRequestHandler)
     return 0;
   /*
@@ -288,6 +310,9 @@ DWORD ServerImpl::OnUpdateInputPosition(WEASEL_IPC_COMMAND uMsg,
     rc = {lt.x, lt.y, rb.x, rb.y};
   }
 
+  probe.Add(weasel_probe::Format(
+      ",\"left\":%ld,\"top\":%ld,\"right\":%ld,\"bottom\":%ld", rc.left,
+      rc.top, rc.right, rc.bottom));
   m_pRequestHandler->UpdateInputPosition(rc, lParam);
   return 0;
 }
@@ -376,6 +401,10 @@ DWORD ServerImpl::OnChangePage(WEASEL_IPC_COMMAND uMsg,
 
 template <typename _Resp>
 void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
+  weasel_probe::Scope probe(
+      "server.handle_pipe_message",
+      weasel_probe::Format(",\"msg\":%d,\"wparam\":%lu,\"lparam\":%lu",
+                           pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam));
   DWORD result;
 
   MAP_PIPE_MSG_HANDLE(pipe_msg.Msg, pipe_msg.wParam, pipe_msg.lParam)
@@ -399,6 +428,7 @@ void ServerImpl::HandlePipeMessage(PipeMessage pipe_msg, _Resp resp) {
   PIPE_MSG_HANDLE(WEASEL_IPC_TRAY_COMMAND, OnCommand);
   END_MAP_PIPE_MSG_HANDLE(result);
 
+  probe.Add(weasel_probe::Format(",\"result\":%lu", result));
   resp(result);
 }
 
@@ -430,6 +460,10 @@ void PipeServer::_ProcessPipeThread(HANDLE pipe, ServerHandler const& handler) {
     for (;;) {
       Res msg;
       _Receive(pipe, &msg, sizeof(msg));
+      weasel_probe::Instant(
+          "server.pipe_received",
+          weasel_probe::Format(",\"msg\":%d,\"wparam\":%lu,\"lparam\":%lu",
+                               msg.Msg, msg.wParam, msg.lParam));
       handler(msg, [this, pipe](Msg resp) { _Send(pipe, resp); });
     }
   } catch (...) {

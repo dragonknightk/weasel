@@ -2,6 +2,7 @@
 #include "WeaselIPC.h"
 #include "WeaselTSF.h"
 #include <KeyEvent.h>
+#include <WeaselProbe.h>
 #include "CandidateList.h"
 
 static weasel::KeyEvent prevKeyEvent;
@@ -9,16 +10,23 @@ static BOOL prevfEaten = FALSE;
 static int keyCountToSimulate = 0;
 
 void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
+  weasel_probe::Scope probe(
+      "tsf.process_key_event",
+      weasel_probe::Format(",\"wparam\":%llu,\"lparam\":%lld",
+                           static_cast<unsigned long long>(wParam),
+                           static_cast<long long>(lParam)));
   // when _IsKeyboardDisabled don't eat the key,
   // when keyboard closable and keyboard closed, don't eat the key
   if ((_isToOpenClose && !_IsKeyboardOpen()) || _IsKeyboardDisabled()) {
     *pfEaten = FALSE;
+    probe.Add(",\"early\":\"keyboard_disabled\"");
     return;
   }
 
   // if server connection is Not OK, don't eat it.
   if (!_EnsureServerConnected()) {
     *pfEaten = FALSE;
+    probe.Add(",\"early\":\"server_not_connected\"");
     return;
   }
   weasel::KeyEvent ke;
@@ -26,7 +34,10 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
   if (!ConvertKeyEvent(static_cast<UINT>(wParam), lParam, _lpbKeyState, ke)) {
     /* Unknown key event */
     *pfEaten = FALSE;
+    probe.Add(",\"early\":\"convert_key_failed\"");
   } else {
+    probe.Add(weasel_probe::Format(",\"keycode\":%lu,\"mask\":%lu",
+                                   ke.keycode, ke.mask));
     // cheet key code when vertical auto reverse happened, swap up and down
     if (_cand->GetIsReposition()) {
       if (ke.keycode == ibus::Up)
@@ -34,8 +45,14 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
       else if (ke.keycode == ibus::Down)
         ke.keycode = ibus::Up;
     }
-    if (!keyCountToSimulate)
+    if (!keyCountToSimulate) {
+      weasel_probe::Scope ipc_probe(
+          "tsf.client_process_key_event",
+          weasel_probe::Format(",\"keycode\":%lu,\"mask\":%lu", ke.keycode,
+                               ke.mask));
       *pfEaten = (BOOL)m_client.ProcessKeyEvent(ke);
+      ipc_probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
+    }
 
     if (ke.keycode == ibus::Caps_Lock) {
       if (prevKeyEvent.keycode == ibus::Caps_Lock && prevfEaten == TRUE &&
@@ -60,12 +77,15 @@ void WeaselTSF::_ProcessKeyEvent(WPARAM wParam, LPARAM lParam, BOOL* pfEaten) {
     prevfEaten = *pfEaten;
     prevKeyEvent = ke;
   }
+  probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
 }
 
 STDAPI WeaselTSF::OnSetFocus(BOOL fForeground) {
-  if (fForeground)
+  _hasLastCompositionPosition = false;
+  if (fForeground) {
     m_client.FocusIn();
-  else {
+    _cand->PrewarmUIResources();
+  } else {
     m_client.FocusOut();
     _AbortComposition();
   }
@@ -87,6 +107,11 @@ STDAPI WeaselTSF::OnTestKeyDown(ITfContext* pContext,
                                 WPARAM wParam,
                                 LPARAM lParam,
                                 BOOL* pfEaten) {
+  weasel_probe::Scope probe(
+      "tsf.on_test_key_down",
+      weasel_probe::Format(",\"wparam\":%llu,\"lparam\":%lld",
+                           static_cast<unsigned long long>(wParam),
+                           static_cast<long long>(lParam)));
   _fTestKeyUpPending = FALSE;
   if (_fTestKeyDownPending) {
     *pfEaten = TRUE;
@@ -96,6 +121,7 @@ STDAPI WeaselTSF::OnTestKeyDown(ITfContext* pContext,
   _UpdateComposition(pContext);
   if (*pfEaten)
     _fTestKeyDownPending = TRUE;
+  probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
   return S_OK;
 }
 
@@ -103,6 +129,11 @@ STDAPI WeaselTSF::OnKeyDown(ITfContext* pContext,
                             WPARAM wParam,
                             LPARAM lParam,
                             BOOL* pfEaten) {
+  weasel_probe::Scope probe(
+      "tsf.on_key_down",
+      weasel_probe::Format(",\"wparam\":%llu,\"lparam\":%lld",
+                           static_cast<unsigned long long>(wParam),
+                           static_cast<long long>(lParam)));
   _fTestKeyUpPending = FALSE;
   if (_fTestKeyDownPending) {
     _fTestKeyDownPending = FALSE;
@@ -111,6 +142,7 @@ STDAPI WeaselTSF::OnKeyDown(ITfContext* pContext,
     _ProcessKeyEvent(wParam, lParam, pfEaten);
     _UpdateComposition(pContext);
   }
+  probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
   return S_OK;
 }
 
@@ -118,6 +150,11 @@ STDAPI WeaselTSF::OnTestKeyUp(ITfContext* pContext,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL* pfEaten) {
+  weasel_probe::Scope probe(
+      "tsf.on_test_key_up",
+      weasel_probe::Format(",\"wparam\":%llu,\"lparam\":%lld",
+                           static_cast<unsigned long long>(wParam),
+                           static_cast<long long>(lParam)));
   _fTestKeyDownPending = FALSE;
   if (_fTestKeyUpPending) {
     *pfEaten = TRUE;
@@ -127,6 +164,7 @@ STDAPI WeaselTSF::OnTestKeyUp(ITfContext* pContext,
   _UpdateComposition(pContext);
   if (*pfEaten)
     _fTestKeyUpPending = TRUE;
+  probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
   return S_OK;
 }
 
@@ -134,6 +172,11 @@ STDAPI WeaselTSF::OnKeyUp(ITfContext* pContext,
                           WPARAM wParam,
                           LPARAM lParam,
                           BOOL* pfEaten) {
+  weasel_probe::Scope probe(
+      "tsf.on_key_up",
+      weasel_probe::Format(",\"wparam\":%llu,\"lparam\":%lld",
+                           static_cast<unsigned long long>(wParam),
+                           static_cast<long long>(lParam)));
   _fTestKeyDownPending = FALSE;
   if (_fTestKeyUpPending) {
     _fTestKeyUpPending = FALSE;
@@ -143,6 +186,7 @@ STDAPI WeaselTSF::OnKeyUp(ITfContext* pContext,
     if (!_async_edit)
       _UpdateComposition(pContext);
   }
+  probe.Add(weasel_probe::Format(",\"eaten\":%d", *pfEaten));
   return S_OK;
 }
 

@@ -1,6 +1,7 @@
 ﻿#include "stdafx.h"
 
 #include <WeaselIPCData.h>
+#include <WeaselProbe.h>
 #include <thread>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -92,10 +93,14 @@ STDAPI_(ULONG) WeaselTSF::Release() {
 }
 
 STDAPI WeaselTSF::Activate(ITfThreadMgr* pThreadMgr, TfClientId tfClientId) {
+  weasel_probe::Scope probe(
+      "tsf.activate",
+      weasel_probe::Format(",\"tf_client_id\":%lu", tfClientId));
   return ActivateEx(pThreadMgr, tfClientId, 0U);
 }
 
 STDAPI WeaselTSF::Deactivate() {
+  weasel_probe::Scope probe("tsf.deactivate");
   m_client.EndSession();
 
   _InitTextEditSink(com_ptr<ITfDocumentMgr>());
@@ -123,6 +128,10 @@ STDAPI WeaselTSF::Deactivate() {
 STDAPI WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
                              TfClientId tfClientId,
                              DWORD dwFlags) {
+  weasel_probe::Scope probe(
+      "tsf.activate_ex",
+      weasel_probe::Format(",\"tf_client_id\":%lu,\"flags\":%lu", tfClientId,
+                           dwFlags));
   com_ptr<ITfDocumentMgr> pDocMgrFocus;
   _activateFlags = dwFlags;
 
@@ -160,12 +169,16 @@ STDAPI WeaselTSF::ActivateEx(ITfThreadMgr* pThreadMgr,
   if (!_InitThreadFocusSink())
     goto ExitError;
 
-  _EnsureServerConnected();
+  if (_EnsureServerConnected()) {
+    _cand->PrewarmUIResources();
+  }
 
+  probe.Add(",\"ok\":1");
   return S_OK;
 
 ExitError:
   Deactivate();
+  probe.Add(",\"ok\":0");
   return E_FAIL;
 }
 
@@ -178,8 +191,10 @@ STDMETHODIMP WeaselTSF::OnSetThreadFocus() {
     m_client.ProcessKeyEvent(0);
     weasel::ResponseParser parser(NULL, NULL, &_status, NULL, &_cand->style());
     bool ok = m_client.GetResponseData(std::ref(parser));
-    if (ok)
+    if (ok) {
       _UpdateLanguageBar(_status);
+      _cand->PrewarmUIResources();
+    }
   }
   return S_OK;
 }

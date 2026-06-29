@@ -25,10 +25,13 @@ class WeaselPanel
     : public CWindowImpl<WeaselPanel, CWindow, CWeaselPanelTraits>,
       CDoubleBufferImpl<WeaselPanel> {
  public:
+  static constexpr UINT WM_WEASEL_ASYNC_PAINT = WM_APP + 0x517;
+
   BEGIN_MSG_MAP(WeaselPanel)
   MESSAGE_HANDLER(WM_CREATE, OnCreate)
   MESSAGE_HANDLER(WM_DESTROY, OnDestroy)
   MESSAGE_HANDLER(WM_DPICHANGED, OnDpiChanged)
+  MESSAGE_HANDLER(WM_WEASEL_ASYNC_PAINT, OnAsyncPaint)
   MESSAGE_HANDLER(WM_MOUSEACTIVATE, OnMouseActivate)
   MESSAGE_HANDLER(WM_LBUTTONUP, OnLeftClickedUp)
   MESSAGE_HANDLER(WM_LBUTTONDOWN, OnLeftClickedDown)
@@ -41,6 +44,7 @@ class WeaselPanel
   LRESULT OnCreate(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
   LRESULT OnDestroy(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
   LRESULT OnDpiChanged(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
+  LRESULT OnAsyncPaint(UINT uMsg, WPARAM wParam, LPARAM lParam, BOOL& bHandled);
   LRESULT OnMouseActivate(UINT uMsg,
                           WPARAM wParam,
                           LPARAM lParam,
@@ -118,6 +122,7 @@ class WeaselPanel
   int m_offsety_preedit;
   int m_offsety_aux;
   bool m_istorepos;
+  bool m_asyncPaintPending = false;
 
   CIcon m_iconDisabled;
   CIcon m_iconEnabled;
@@ -141,7 +146,7 @@ class WeaselPanel
   bool hide_candidates;
   bool m_sticky;
   // for multi font_face & font_point
-  PDWR pDWR;
+  PDWR& pDWR;
   std::function<void(size_t* const, size_t* const, bool* const, bool* const)>&
       _UICallback;
   float bar_scale_ = 1.0;

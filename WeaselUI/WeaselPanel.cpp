@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include <WeaselProbe.h>
 #include "WeaselPanel.h"
 
 #include <utility>
@@ -68,28 +69,55 @@ WeaselPanel::WeaselPanel(weasel::UI& ui)
       pDWR(ui.pdwr()),
       _UICallback(ui.uiCallback()),
       _m_gdiplusToken(0) {
-  m_iconDisabled.LoadIconW(IDI_RELOAD, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
-                           LR_DEFAULTCOLOR);
-  m_iconEnabled.LoadIconW(IDI_ZH, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
+  weasel_probe::Scope probe("ui.panel.constructor.body");
+  {
+    weasel_probe::Scope icon_probe("ui.panel.constructor.load_icons");
+    m_iconDisabled.LoadIconW(IDI_RELOAD, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
+                             LR_DEFAULTCOLOR);
+    m_iconEnabled.LoadIconW(IDI_ZH, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
+                            LR_DEFAULTCOLOR);
+    m_iconAlpha.LoadIconW(IDI_EN, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
                           LR_DEFAULTCOLOR);
-  m_iconAlpha.LoadIconW(IDI_EN, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
-                        LR_DEFAULTCOLOR);
-  m_iconFull.LoadIconW(IDI_FULL_SHAPE, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
-                       LR_DEFAULTCOLOR);
-  m_iconHalf.LoadIconW(IDI_HALF_SHAPE, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
-                       LR_DEFAULTCOLOR);
+    m_iconFull.LoadIconW(IDI_FULL_SHAPE, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
+                         LR_DEFAULTCOLOR);
+    m_iconHalf.LoadIconW(IDI_HALF_SHAPE, STATUS_ICON_SIZE, STATUS_ICON_SIZE,
+                         LR_DEFAULTCOLOR);
+  }
   // for gdi+ drawings, initialization
-  GdiplusStartup(&_m_gdiplusToken, &_m_gdiplusStartupInput, NULL);
+  {
+    weasel_probe::Scope gdiplus_probe("ui.panel.constructor.gdiplus_startup");
+    Gdiplus::Status status =
+        GdiplusStartup(&_m_gdiplusToken, &_m_gdiplusStartupInput, NULL);
+    gdiplus_probe.Add(weasel_probe::Format(
+        ",\"status\":%d,\"token\":%llu", status,
+        static_cast<unsigned long long>(_m_gdiplusToken)));
+  }
 
-  HMONITOR hMonitor = MonitorFromRect(m_inputPos, MONITOR_DEFAULTTONEAREST);
+  HMONITOR hMonitor = nullptr;
   UINT dpiX = 96, dpiY = 96;
-  if (hMonitor) {
-    GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
-    m_hMonitor = hMonitor;
+  {
+    weasel_probe::Scope dpi_probe("ui.panel.constructor.query_dpi");
+    hMonitor = MonitorFromRect(m_inputPos, MONITOR_DEFAULTTONEAREST);
+    HRESULT dpi_hr = E_FAIL;
+    if (hMonitor) {
+      dpi_hr = GetDpiForMonitor(hMonitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+      m_hMonitor = hMonitor;
+    }
+    dpi_probe.Add(weasel_probe::Format(
+        ",\"monitor\":%llu,\"hr\":%ld,\"dpi_x\":%u,\"dpi_y\":%u",
+        static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(hMonitor)),
+        dpi_hr, dpiX, dpiY));
   }
   dpi = dpiX;
-  _InitFontRes();
+  {
+    weasel_probe::Scope font_probe("ui.panel.constructor.init_font_res");
+    _InitFontRes();
+  }
   m_ostyle = m_style;
+  probe.Add(weasel_probe::Format(
+      ",\"dpi\":%u,\"monitor\":%llu",
+      dpi,
+      static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(hMonitor))));
 }
 
 WeaselPanel::~WeaselPanel() {
@@ -133,6 +161,13 @@ void WeaselPanel::_CreateLayout() {
 
 // 更新界面
 void WeaselPanel::Refresh() {
+  weasel_probe::Scope probe(
+      "ui.panel.refresh",
+      weasel_probe::Format(
+          ",\"composing\":%d,\"candidate_count_raw\":%zu,\"preedit_len\":%zu,"
+          "\"aux_len\":%zu",
+          m_status.composing, m_ctx.cinfo.candies.size(),
+          m_ctx.preedit.str.size(), m_ctx.aux.str.size()));
   bool should_show_icon =
       (m_status.ascii_mode || !m_status.composing || !m_ctx.aux.empty());
   m_candidateCount = min(m_ctx.cinfo.candies.size(), MAX_CANDIDATES_COUNT);
@@ -165,14 +200,29 @@ void WeaselPanel::Refresh() {
   // only RedrawWindow if no need to hide candidates window, or
   // inline_no_candidates
   if (!hide_candidates || inline_no_candidates) {
-    _InitFontRes();
-    _CreateLayout();
+    {
+      weasel_probe::Scope font_probe("ui.panel.init_font_res");
+      _InitFontRes();
+    }
+    {
+      weasel_probe::Scope layout_create_probe("ui.panel.create_layout");
+      _CreateLayout();
+    }
 
     CDCHandle dc = GetDC();
-    m_layout->DoLayout(dc, pDWR);
+    {
+      weasel_probe::Scope layout_probe("ui.panel.do_layout");
+      m_layout->DoLayout(dc, pDWR);
+    }
     ReleaseDC(dc);
-    _ResizeWindow();
-    _RepositionWindow();
+    {
+      weasel_probe::Scope resize_probe("ui.panel.resize_window");
+      _ResizeWindow();
+    }
+    {
+      weasel_probe::Scope reposition_probe("ui.panel.reposition_window.refresh");
+      _RepositionWindow();
+    }
     if (m_ctx != m_octx) {
       m_octx = m_ctx;
       RedrawWindow();
@@ -188,7 +238,16 @@ void WeaselPanel::_InitFontRes(bool forced) {
   // prepare d2d1 resources
   // if style changed, or dpi changed, or pDWR NULL, re-initialize directwrite
   // resources
-  if (forced || (pDWR == NULL) || (m_ostyle != m_style) || (dpiX != dpi)) {
+  bool style_changed = (m_ostyle != m_style);
+  bool dpi_changed = (dpiX != dpi);
+  bool need_rebuild = forced || (pDWR == NULL) || style_changed || dpi_changed;
+  weasel_probe::Scope probe(
+      "ui.panel.init_font_res.ensure",
+      weasel_probe::Format(
+          ",\"forced\":%d,\"had_dwr\":%d,\"dpi\":%u,\"new_dpi\":%u,"
+          "\"style_changed\":%d,\"dpi_changed\":%d",
+          forced, pDWR != NULL, dpi, dpiX, style_changed, dpi_changed));
+  if (need_rebuild) {
     pDWR.reset();
     pDWR = std::make_shared<DirectWriteResources>(m_style, dpiX);
     pDWR->pRenderTarget->SetTextAntialiasMode(
@@ -197,6 +256,8 @@ void WeaselPanel::_InitFontRes(bool forced) {
   m_ostyle = m_style;
   dpi = dpiX;
   dpiScaleLayout = (float)dpi / 96.0f;
+  probe.Add(weasel_probe::Format(",\"rebuilt\":%d,\"has_dwr\":%d",
+                                 need_rebuild, pDWR != NULL));
 }
 
 static HBITMAP CopyDCToBitmap(HDC hDC, LPRECT lpRect) {
@@ -631,6 +692,12 @@ void WeaselPanel::_HighlightText(CDCHandle& dc,
 bool WeaselPanel::_DrawPreedit(const Text& text,
                                CDCHandle dc,
                                const CRect& rc) {
+  weasel_probe::Scope probe(
+      "ui.panel.draw_preedit",
+      weasel_probe::Format(",\"len\":%zu,\"attributes\":%zu,"
+                           "\"candidate_count\":%d",
+                           text.str.size(), text.attributes.size(),
+                           m_candidateCount));
   bool drawn = false;
   std::wstring const& t = text.str;
   IDWriteTextFormat1* txtFormat = pDWR->pPreeditTextFormat.Get();
@@ -720,6 +787,7 @@ bool WeaselPanel::_DrawPreedit(const Text& text,
     }
     drawn = true;
   }
+  probe.Add(weasel_probe::Format(",\"drawn\":%d", drawn));
   return drawn;
 }
 
@@ -727,6 +795,12 @@ bool WeaselPanel::_DrawPreedit(const Text& text,
 bool WeaselPanel::_DrawPreeditBack(const Text& text,
                                    CDCHandle dc,
                                    const CRect& rc) {
+  weasel_probe::Scope probe(
+      "ui.panel.draw_preedit_back",
+      weasel_probe::Format(",\"len\":%zu,\"attributes\":%zu,"
+                           "\"candidate_count\":%d",
+                           text.str.size(), text.attributes.size(),
+                           m_candidateCount));
   bool drawn = false;
   std::wstring const& t = text.str;
   IDWriteTextFormat1* txtFormat = pDWR->pPreeditTextFormat.Get();
@@ -779,10 +853,17 @@ bool WeaselPanel::_DrawPreeditBack(const Text& text,
     }
     drawn = true;
   }
+  probe.Add(weasel_probe::Format(",\"drawn\":%d", drawn));
   return drawn;
 }
 
 bool WeaselPanel::_DrawCandidates(CDCHandle& dc, bool back) {
+  weasel_probe::Scope probe(
+      back ? "ui.panel.draw_candidates_back" : "ui.panel.draw_candidates_text",
+      weasel_probe::Format(",\"candidate_count\":%d,\"highlighted\":%zu,"
+                           "\"hover\":%d",
+                           m_candidateCount, m_ctx.cinfo.highlighted,
+                           m_hoverIndex));
   bool drawn = false;
   const std::vector<Text>& candidates(m_ctx.cinfo.candies);
   const std::vector<Text>& comments(m_ctx.cinfo.comments);
@@ -981,25 +1062,50 @@ bool WeaselPanel::_DrawCandidates(CDCHandle& dc, bool back) {
       }
     }
   }
+  probe.Add(weasel_probe::Format(",\"drawn\":%d", drawn));
   return drawn;
 }
 
 // draw client area
 void WeaselPanel::DoPaint(CDCHandle dc) {
-  // turn off WS_EX_TRANSPARENT, for better resp performance
-  ModifyStyleEx(WS_EX_TRANSPARENT, WS_EX_LAYERED);
-  GetClientRect(&rcw);
-  // prepare memDC
-  CDCHandle hdc = ::GetDC(m_hWnd);
-  CDCHandle memDC = ::CreateCompatibleDC(hdc);
-  HBITMAP memBitmap = ::CreateCompatibleBitmap(hdc, rcw.Width(), rcw.Height());
-  ::SelectObject(memDC, memBitmap);
-  ReleaseDC(hdc);
+  weasel_probe::Scope probe(
+      "ui.panel.do_paint",
+      weasel_probe::Format(",\"candidate_count\":%d,\"preedit_len\":%zu,"
+                           "\"aux_len\":%zu",
+                           m_candidateCount, m_ctx.preedit.str.size(),
+                           m_ctx.aux.str.size()));
+  {
+    weasel_probe::Scope style_probe("ui.panel.do_paint.modify_style");
+    ModifyStyleEx(WS_EX_TRANSPARENT, WS_EX_LAYERED);
+  }
+  {
+    weasel_probe::Scope rect_probe("ui.panel.do_paint.get_client_rect");
+    GetClientRect(&rcw);
+    rect_probe.Add(weasel_probe::Format(",\"width\":%ld,\"height\":%ld",
+                                        rcw.Width(), rcw.Height()));
+  }
+  CDCHandle memDC = NULL;
+  HBITMAP memBitmap = NULL;
+  {
+    weasel_probe::Scope mem_probe(
+        "ui.panel.do_paint.create_memdc",
+        weasel_probe::Format(",\"width\":%ld,\"height\":%ld", rcw.Width(),
+                             rcw.Height()));
+    CDCHandle hdc = ::GetDC(m_hWnd);
+    memDC = ::CreateCompatibleDC(hdc);
+    memBitmap = ::CreateCompatibleBitmap(hdc, rcw.Width(), rcw.Height());
+    ::SelectObject(memDC, memBitmap);
+    ReleaseDC(hdc);
+    mem_probe.Add(weasel_probe::Format(
+        ",\"has_memdc\":%d,\"has_bitmap\":%d", memDC != NULL,
+        memBitmap != NULL));
+  }
   bool drawn = false;
   if (!hide_candidates) {
     CRect auxrc = m_layout->GetAuxiliaryRect();
     CRect preeditrc = m_layout->GetPreeditRect();
     if (m_istorepos) {
+      weasel_probe::Scope reverse_probe("ui.panel.do_paint.reverse_offsets");
       CRect* rects = new CRect[m_candidateCount];
       int* btmys = new int[m_candidateCount];
       for (auto i = 0; i < m_candidateCount && i < MAX_CANDIDATES_COUNT; ++i) {
@@ -1037,6 +1143,7 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
     // background and candidates back, hilite back drawing start
     if ((!m_ctx.empty() && !m_style.inline_preedit) ||
         (m_style.inline_preedit && (m_candidateCount || !m_ctx.aux.empty()))) {
+      weasel_probe::Scope background_probe("ui.panel.do_paint.background");
       CRect backrc = m_layout->GetContentRect();
       _HighlightText(memDC, backrc, m_style.back_color, m_style.shadow_color,
                      DPI_SCALE(m_style.round_corner_ex), BackType::BACKGROUND,
@@ -1058,11 +1165,20 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
 
     // begin  texts drawing, if pRenderTarget failed, force to reinit
     // directwrite resources
-    if (FAILED(pDWR->pRenderTarget->BindDC(memDC, &rcw))) {
-      _InitFontRes(true);
-      pDWR->pRenderTarget->BindDC(memDC, &rcw);
+    HRESULT bind_hr = S_OK;
+    {
+      weasel_probe::Scope bind_probe("ui.panel.do_paint.bind_dc");
+      bind_hr = pDWR->pRenderTarget->BindDC(memDC, &rcw);
+      bind_probe.Add(weasel_probe::Format(",\"hr\":%ld", bind_hr));
     }
-    pDWR->pRenderTarget->BeginDraw();
+    if (FAILED(bind_hr)) {
+      _InitFontRes(true);
+      bind_hr = pDWR->pRenderTarget->BindDC(memDC, &rcw);
+    }
+    {
+      weasel_probe::Scope begin_probe("ui.panel.do_paint.begin_draw");
+      pDWR->pRenderTarget->BeginDraw();
+    }
     // draw auxiliary string
     if (!m_ctx.aux.str.empty())
       drawn |= _DrawPreedit(m_ctx.aux, memDC, auxrc);
@@ -1072,7 +1188,13 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
     // draw candidates string
     if (m_candidateCount)
       drawn |= _DrawCandidates(memDC);
-    if (FAILED(pDWR->pRenderTarget->EndDraw())) {
+    HRESULT end_hr = S_OK;
+    {
+      weasel_probe::Scope end_probe("ui.panel.do_paint.end_draw");
+      end_hr = pDWR->pRenderTarget->EndDraw();
+      end_probe.Add(weasel_probe::Format(",\"hr\":%ld", end_hr));
+    }
+    if (FAILED(end_hr)) {
       _InitFontRes(true);
       Refresh();
     }
@@ -1080,6 +1202,7 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
 
     // status icon (I guess Metro IME stole my idea :)
     if (m_layout->ShouldDisplayStatusIcon()) {
+      weasel_probe::Scope icon_probe("ui.panel.do_paint.status_icon");
       // decide if custom schema zhung icon to show
       LoadIconNecessary(m_current_zhung_icon, m_style.current_zhung_icon,
                         m_iconEnabled, IDI_ZH);
@@ -1110,22 +1233,45 @@ void WeaselPanel::DoPaint(CDCHandle dc) {
     if (!drawn)
       ShowWindow(SW_HIDE);
   }
-  _LayerUpdate(rcw, memDC);
+  {
+    weasel_probe::Scope layer_probe("ui.panel.do_paint.layer_update_call");
+    _LayerUpdate(rcw, memDC);
+  }
 
   // clean objs
-  ::DeleteDC(memDC);
-  ::DeleteObject(memBitmap);
+  {
+    weasel_probe::Scope cleanup_probe("ui.panel.do_paint.cleanup");
+    ::DeleteDC(memDC);
+    ::DeleteObject(memBitmap);
+  }
 }
 
 // 由于某些软件并不依赖 WM_PAINT 消息来重绘，在消息循环中直接忽略掉了 WM_PAINT
 // 消息， 导致 DoPaint() 永远不会被调用，这里手动调用 DoPaint() 强制重绘
 void WeaselPanel::RedrawWindow() {
-  HDC hdc = GetDC();
-  DoPaint(hdc);
-  ReleaseDC(hdc);
+  weasel_probe::Scope probe("ui.panel.redraw_window");
+  if (!IsWindow()) {
+    probe.Add(",\"ok\":0,\"reason\":\"not_window\"");
+    return;
+  }
+  if (m_asyncPaintPending) {
+    probe.Add(",\"posted\":0,\"coalesced\":1");
+    return;
+  }
+  m_asyncPaintPending = true;
+  BOOL posted = PostMessage(WM_WEASEL_ASYNC_PAINT, 0, 0);
+  probe.Add(weasel_probe::Format(",\"posted\":%d,\"last_error\":%lu", posted,
+                                 posted ? 0 : GetLastError()));
+  if (!posted) {
+    m_asyncPaintPending = false;
+  }
 }
 
 void WeaselPanel::_LayerUpdate(const CRect& rc, CDCHandle dc) {
+  weasel_probe::Scope probe(
+      "ui.panel.layer_update",
+      weasel_probe::Format(",\"width\":%ld,\"height\":%ld", rc.Width(),
+                           rc.Height()));
   HDC ScreenDC = ::GetDC(NULL);
   CRect rect;
   GetWindowRect(&rect);
@@ -1134,8 +1280,11 @@ void WeaselPanel::_LayerUpdate(const CRect& rc, CDCHandle dc) {
   SIZE sz = {rc.Width(), rc.Height()};
 
   BLENDFUNCTION bf = {AC_SRC_OVER, 0, 0XFF, AC_SRC_ALPHA};
-  UpdateLayeredWindow(m_hWnd, ScreenDC, &WindowPosAtScreen, &sz, dc,
-                      &PointOriginal, RGB(0, 0, 0), &bf, ULW_ALPHA);
+  BOOL ok = UpdateLayeredWindow(m_hWnd, ScreenDC, &WindowPosAtScreen, &sz, dc,
+                                &PointOriginal, RGB(0, 0, 0), &bf,
+                                ULW_ALPHA);
+  probe.Add(weasel_probe::Format(",\"ok\":%d,\"last_error\":%lu", ok,
+                                 ok ? 0 : GetLastError()));
   ReleaseDC(ScreenDC);
 }
 
@@ -1143,9 +1292,20 @@ LRESULT WeaselPanel::OnCreate(UINT uMsg,
                               WPARAM wParam,
                               LPARAM lParam,
                               BOOL& bHandled) {
+  weasel_probe::Scope probe(
+      "ui.panel.on_create",
+      weasel_probe::Format(
+          ",\"msg\":%u,\"wparam\":%llu,\"lparam\":%lld,\"hwnd\":%llu",
+          uMsg, static_cast<unsigned long long>(wParam),
+          static_cast<long long>(lParam),
+          static_cast<unsigned long long>(reinterpret_cast<UINT_PTR>(m_hWnd))));
   m_mouse_entry = false;
   m_hoverIndex = -1;
-  Refresh();
+  {
+    weasel_probe::Scope refresh_probe("ui.panel.on_create.refresh_call");
+    Refresh();
+  }
+  probe.Add(",\"return\":1");
   return TRUE;
 }
 
@@ -1153,11 +1313,33 @@ LRESULT WeaselPanel::OnDestroy(UINT uMsg,
                                WPARAM wParam,
                                LPARAM lParam,
                                BOOL& bHandled) {
+  m_asyncPaintPending = false;
   m_hoverIndex = -1;
   m_lastMousePos = {-1, -1};
   m_sticky = false;
   delete m_layout;
   m_layout = NULL;
+  return 0;
+}
+
+LRESULT WeaselPanel::OnAsyncPaint(UINT uMsg,
+                                  WPARAM wParam,
+                                  LPARAM lParam,
+                                  BOOL& bHandled) {
+  weasel_probe::Scope probe("ui.panel.async_paint");
+  m_asyncPaintPending = false;
+  if (!IsWindow()) {
+    probe.Add(",\"ok\":0,\"reason\":\"not_window\"");
+    bHandled = true;
+    return 0;
+  }
+  HDC hdc = GetDC();
+  probe.Add(weasel_probe::Format(",\"has_dc\":%d", hdc != NULL));
+  if (hdc) {
+    DoPaint(hdc);
+    ReleaseDC(hdc);
+  }
+  bHandled = true;
   return 0;
 }
 
@@ -1170,6 +1352,12 @@ LRESULT WeaselPanel::OnDpiChanged(UINT uMsg,
 }
 
 void WeaselPanel::MoveTo(RECT const& rc) {
+  weasel_probe::Scope probe(
+      "ui.panel.move_to",
+      weasel_probe::Format(
+          ",\"left\":%ld,\"top\":%ld,\"right\":%ld,\"bottom\":%ld,"
+          "\"has_layout\":%d",
+          rc.left, rc.top, rc.right, rc.bottom, !!m_layout));
   if (!m_layout)
     return;  // avoid handling nullptr in _RepositionWindow
   m_redraw_by_monitor_change = false;
@@ -1186,7 +1374,11 @@ void WeaselPanel::MoveTo(RECT const& rc) {
     // Force reposition the window
     m_inputPos = rc;
     m_inputPos.OffsetRect(0, 6);
-    _RepositionWindow(true);
+    {
+      weasel_probe::Scope reposition_probe(
+          "ui.panel.reposition_window.move_to_reset_sticky");
+      _RepositionWindow(true);
+    }
     RedrawWindow();
     return;
   }
@@ -1198,7 +1390,11 @@ void WeaselPanel::MoveTo(RECT const& rc) {
     ::GetCursorPos(&p);
     RECT irc{p.x - STATUS_ICON_SIZE, p.y - STATUS_ICON_SIZE, p.x, p.y};
     m_inputPos = irc;
-    _RepositionWindow(true);
+    {
+      weasel_probe::Scope reposition_probe(
+          "ui.panel.reposition_window.move_to_ascii_tip");
+      _RepositionWindow(true);
+    }
     RedrawWindow();
   } else if (!(rc.left == m_inputPos.left && rc.bottom != m_inputPos.bottom &&
                abs(rc.bottom - m_inputPos.bottom) < 6) ||
@@ -1210,7 +1406,11 @@ void WeaselPanel::MoveTo(RECT const& rc) {
     // buffer current m_istorepos status
     bool m_istorepos_buf = m_istorepos;
     // with parameter to avoid vertical flicker
-    _RepositionWindow(true);
+    {
+      weasel_probe::Scope reposition_probe(
+          "ui.panel.reposition_window.move_to");
+      _RepositionWindow(true);
+    }
     // m_istorepos status changed by _RepositionWindow, or tips to show,
     // redrawing is required
     if (m_istorepos != m_istorepos_buf || !m_ctx.aux.empty() ||
@@ -1220,6 +1420,13 @@ void WeaselPanel::MoveTo(RECT const& rc) {
 }
 
 void WeaselPanel::_RepositionWindow(const bool& adj) {
+  weasel_probe::Scope probe(
+      "ui.panel.reposition_window",
+      weasel_probe::Format(",\"adj\":%d,\"input_left\":%ld,"
+                           "\"input_top\":%ld,\"input_right\":%ld,"
+                           "\"input_bottom\":%ld",
+                           adj, m_inputPos.left, m_inputPos.top,
+                           m_inputPos.right, m_inputPos.bottom));
   RECT rcWorkArea;
   memset(&rcWorkArea, 0, sizeof(rcWorkArea));
   HMONITOR hMonitor = MonitorFromRect(m_inputPos, MONITOR_DEFAULTTONEAREST);
@@ -1287,8 +1494,13 @@ void WeaselPanel::_RepositionWindow(const bool& adj) {
     y = rcWorkArea.top;  // over workarea top
   // memorize adjusted position (to avoid window bouncing on height change)
   m_inputPos.bottom = y;
-  SetWindowPos(HWND_TOPMOST, x, y, 0, 0,
-               SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+  BOOL ok = SetWindowPos(HWND_TOPMOST, x, y, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW);
+  probe.Add(weasel_probe::Format(
+      ",\"x\":%d,\"y\":%d,\"width\":%d,\"height\":%d,\"sticky\":%d,"
+      "\"istorepos\":%d,\"ok\":%d,\"last_error\":%lu",
+      x, y, width, height, m_sticky, m_istorepos, ok,
+      ok ? 0 : GetLastError()));
 }
 
 void WeaselPanel::_TextOut(const CRect& rc,
@@ -1296,6 +1508,11 @@ void WeaselPanel::_TextOut(const CRect& rc,
                            const size_t& cch,
                            const int& inColor,
                            IDWriteTextFormat1* const pTextFormat) {
+  weasel_probe::Scope probe(
+      "ui.panel.text_out",
+      weasel_probe::Format(",\"len\":%zu,\"width\":%ld,\"height\":%ld,"
+                           "\"has_format\":%d",
+                           cch, rc.Width(), rc.Height(), pTextFormat != NULL));
   if (pTextFormat == NULL)
     return;
   float r = (float)(GetRValue(inColor)) / 255.0f;
@@ -1304,13 +1521,20 @@ void WeaselPanel::_TextOut(const CRect& rc,
   float alpha = (float)((inColor >> 24) & 255) / 255.0f;
   HRESULT hr = S_OK;
   if (pDWR->pBrush == NULL) {
+    weasel_probe::Scope brush_probe("ui.panel.text_out.create_brush");
     HR(pDWR->CreateBrush(D2D1::ColorF(r, g, b, alpha)));
-  } else
+  } else {
+    weasel_probe::Scope brush_probe("ui.panel.text_out.set_brush_color");
     pDWR->SetBrushColor(D2D1::ColorF(r, g, b, alpha));
+  }
 
-  HR(pDWR->CreateTextLayout(psz.c_str(), (int)cch, pTextFormat,
-                            (float)rc.Width(), (float)rc.Height()));
+  {
+    weasel_probe::Scope layout_probe("ui.panel.text_out.create_text_layout");
+    HR(pDWR->CreateTextLayout(psz.c_str(), (int)cch, pTextFormat,
+                              (float)rc.Width(), (float)rc.Height()));
+  }
   if (m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT) {
+    weasel_probe::Scope vertical_probe("ui.panel.text_out.vertical_props");
     DWRITE_FLOW_DIRECTION flow = m_style.vertical_text_left_to_right
                                      ? DWRITE_FLOW_DIRECTION_LEFT_TO_RIGHT
                                      : DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT;
@@ -1323,13 +1547,20 @@ void WeaselPanel::_TextOut(const CRect& rc,
   float offsety = (float)rc.top;
   // prepare for space when first character overhanged
   DWRITE_OVERHANG_METRICS omt;
-  HR(pDWR->GetLayoutOverhangMetrics(&omt));
+  {
+    weasel_probe::Scope overhang_probe("ui.panel.text_out.get_overhang");
+    HR(pDWR->GetLayoutOverhangMetrics(&omt));
+    overhang_probe.Add(weasel_probe::Format(
+        ",\"left\":%.3f,\"top\":%.3f,\"right\":%.3f,\"bottom\":%.3f",
+        omt.left, omt.top, omt.right, omt.bottom));
+  }
   if (m_style.layout_type != UIStyle::LAYOUT_VERTICAL_TEXT && omt.left > 0)
     offsetx += omt.left;
   if (m_style.layout_type == UIStyle::LAYOUT_VERTICAL_TEXT && omt.top > 0)
     offsety += omt.top;
 
   if (pDWR->pTextLayout != NULL) {
+    weasel_probe::Scope draw_probe("ui.panel.text_out.draw_layout");
     pDWR->DrawTextLayoutAt({offsetx, offsety});
 #if 0
     D2D1_RECT_F rectf =  D2D1::RectF(offsetx, offsety, offsetx + rc.Width(), offsety + rc.Height());
